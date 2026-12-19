@@ -1,0 +1,6 @@
+# Copy to ~/.config/pulldash/tunnel.yml and replace the hostname with your own domain.
+# Gate the public hostname with a Cloudflare Access policy before exposing it.
+ingress:
+  - hostname: pulldash.example.com
+    service: http://127.0.0.1:3002
+  - service: http_status:404

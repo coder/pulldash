@@ -1,0 +1,17 @@
+[Unit]
+Description=Pulldash self-hosted PR review UI
+After=network.target
+
+[Service]
+# Adjust WorkingDirectory and bun path for your checkout.
+WorkingDirectory=%h/pulldash
+Environment=PULLDASH_HOST=127.0.0.1
+Environment=PULLDASH_PORT=3002
+Environment=PATH=%h/.local/bin:%h/.bun/bin:%h/.asdf/shims:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-%h/.config/pulldash/env
+ExecStart=/usr/bin/env bun run src/node/main.ts
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

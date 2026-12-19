@@ -1,0 +1,12 @@
+[Unit]
+Description=Cloudflare tunnel for self-hosted Pulldash
+After=network-online.target pulldash.service
+
+[Service]
+# Replace <tunnel-name> and credentials path with your local cloudflared tunnel.
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate --config %h/.config/pulldash/tunnel.yml run --credentials-file %h/.cloudflared/<tunnel-name>.json <tunnel-name>
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

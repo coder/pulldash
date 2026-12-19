@@ -45,6 +45,14 @@ import {
   type PRSearchResult,
 } from "../contexts/github";
 import { useAuth } from "../contexts/auth";
+import {
+  ALL_REPOS_KEY,
+  buildScopedRepoSearchQuery,
+  buildScopedSearchQueries,
+  isRepoInAllowedOrgs,
+  type ScopedFilterConfig,
+  type ScopedRepoFilter,
+} from "../lib/org-scope";
 
 // ============================================================================
 // Types
@@ -64,30 +72,13 @@ interface SearchResult {
 }
 
 // Filter mode type
-type FilterMode =
-  | "review-requested"
-  | "reviewed"
-  | "authored"
-  | "authored-by"
-  | "involves"
-  | "all";
-
-// Special constant for "All Repos" global filter
-const ALL_REPOS_KEY = "__all_repos__";
+type FilterMode = ScopedRepoFilter["mode"];
 
 // Repository with its filter mode
-interface RepoFilter {
-  name: string;
-  mode: FilterMode;
-  authoredBy?: string; // Username for "authored-by" filter mode
-  enabled?: boolean; // Whether the filter is active (defaults to true)
-}
+type RepoFilter = ScopedRepoFilter;
 
 // Filter configuration stored in localStorage
-interface FilterConfig {
-  repos: RepoFilter[];
-  state: "open" | "closed" | "all";
-}
+type FilterConfig = ScopedFilterConfig;
 
 // Check if a filter is the special "All Repos" filter
 function isAllReposFilter(filter: RepoFilter): boolean {
@@ -143,101 +134,11 @@ function saveFilterConfig(config: FilterConfig): void {
 // Query Builder
 // ============================================================================
 
-function getModeFilter(mode: FilterMode, authoredBy?: string): string {
-  switch (mode) {
-    case "review-requested":
-      return "review-requested:@me";
-    case "reviewed":
-      return "reviewed-by:@me";
-    case "authored":
-      return "author:@me";
-    case "authored-by":
-      return authoredBy ? `author:${authoredBy}` : "";
-    case "involves":
-      return "involves:@me";
-    default:
-      return "";
-  }
-}
-
-// Build queries grouped by mode (GitHub doesn't support per-repo qualifiers with OR)
-// Multiple repo: qualifiers act as OR, but user filters apply to all repos
-function buildSearchQueries(config: FilterConfig): string[] {
-  // Filter out disabled repos (enabled defaults to true if not specified)
-  const enabledRepos = config.repos.filter((r) => r.enabled !== false);
-
-  if (enabledRepos.length === 0) {
-    return [];
-  }
-
-  const stateFilter =
-    config.state === "open"
-      ? "is:open"
-      : config.state === "closed"
-        ? "is:closed"
-        : "";
-
-  const queries: string[] = [];
-
-  // Separate "All Repos" filters from specific repo filters
-  const allReposFilters = enabledRepos.filter(isAllReposFilter);
-  const specificRepos = enabledRepos.filter((r) => !isAllReposFilter(r));
-
-  // Handle "All Repos" global filters (one query per mode)
-  for (const filter of allReposFilters) {
-    const parts = ["is:pr", "archived:false"];
-    if (stateFilter) parts.push(stateFilter);
-    const modeFilter = getModeFilter(filter.mode, filter.authoredBy);
-    if (modeFilter) parts.push(modeFilter);
-    // Note: "all" mode on All Repos would be too broad, so we skip it
-    // Also skip "authored-by" without a username
-    if (
-      filter.mode !== "all" &&
-      !(filter.mode === "authored-by" && !filter.authoredBy)
-    ) {
-      queries.push(parts.join(" "));
-    }
-  }
-
-  // Group specific repos by mode+authoredBy (for authored-by, different authors need separate queries)
-  if (specificRepos.length > 0) {
-    // Use a composite key: mode + authoredBy for authored-by mode
-    const byModeKey = new Map<
-      string,
-      { mode: FilterMode; authoredBy?: string; repos: string[] }
-    >();
-    for (const repo of specificRepos) {
-      const key =
-        repo.mode === "authored-by"
-          ? `${repo.mode}:${repo.authoredBy || ""}`
-          : repo.mode;
-      const existing = byModeKey.get(key);
-      if (existing) {
-        existing.repos.push(repo.name);
-      } else {
-        byModeKey.set(key, {
-          mode: repo.mode,
-          authoredBy: repo.authoredBy,
-          repos: [repo.name],
-        });
-      }
-    }
-
-    for (const [, { mode, authoredBy, repos }] of byModeKey) {
-      // Skip authored-by without a username
-      if (mode === "authored-by" && !authoredBy) continue;
-
-      const parts = ["is:pr", "archived:false"];
-      if (stateFilter) parts.push(stateFilter);
-      // Multiple repo: qualifiers act as OR
-      parts.push(...repos.map((r) => `repo:${r}`));
-      const modeFilter = getModeFilter(mode, authoredBy);
-      if (modeFilter) parts.push(modeFilter);
-      queries.push(parts.join(" "));
-    }
-  }
-
-  return queries;
+function buildSearchQueries(
+  config: FilterConfig,
+  allowedOrgs: string[] = []
+): string[] {
+  return buildScopedSearchQueries(config, allowedOrgs);
 }
 
 // ============================================================================
@@ -333,6 +234,35 @@ export function Home() {
   const prList = usePRList();
   const { fetchPRList, refreshPRList } = usePRListActions();
 
+  // Runtime org scope from self-hosted server (/api/config)
+  const [allowedOrgs, setAllowedOrgs] = useState<string[]>([]);
+  const [serverConfigLoaded, setServerConfigLoaded] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/config")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled) return;
+        if (data && Array.isArray(data.allowedOrgs)) {
+          setAllowedOrgs(
+            data.allowedOrgs.filter(
+              (o: unknown): o is string => typeof o === "string" && o.length > 0
+            )
+          );
+        }
+      })
+      .catch(() => {
+        // Static/Electron builds without /api/config stay unscoped
+      })
+      .finally(() => {
+        if (!cancelled) setServerConfigLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // Filter config
   const [config, setConfig] = useState<FilterConfig>(getFilterConfig);
 
@@ -345,8 +275,11 @@ export function Home() {
   const [page, setPage] = useState(1);
   const perPage = 30;
 
-  // Build queries from config (one per mode group)
-  const searchQueries = useMemo(() => buildSearchQueries(config), [config]);
+  // Build queries from config (one per mode group), scoped to allowedOrgs if configured
+  const searchQueries = useMemo(
+    () => buildSearchQueries(config, allowedOrgs),
+    [config, allowedOrgs]
+  );
 
   // Save config to localStorage whenever it changes
   useEffect(() => {
@@ -354,10 +287,15 @@ export function Home() {
   }, [config]);
 
   // Fetch PRs when queries or page changes (or when GitHub becomes ready)
+  // Wait for serverConfigLoaded so org-scoped deployments never fire unscoped queries.
   // Skip if anonymous and queries use @me (requires authentication)
   const queriesRequireAuth = searchQueries.some((q) => q.includes("@me"));
   useEffect(() => {
-    if (githubReady && !(isAnonymous && queriesRequireAuth)) {
+    if (
+      serverConfigLoaded &&
+      githubReady &&
+      !(isAnonymous && queriesRequireAuth)
+    ) {
       fetchPRList(searchQueries, page, perPage);
     }
   }, [
@@ -365,6 +303,7 @@ export function Home() {
     searchQueries,
     page,
     perPage,
+    serverConfigLoaded,
     githubReady,
     isAnonymous,
     queriesRequireAuth,
@@ -380,10 +319,19 @@ export function Home() {
     document.title = isAuthenticated ? "Home · Pulldash" : "Pulldash";
   }, [isAuthenticated]);
 
-  // Convenience accessors
-  const prs = prList.items;
-  const loadingPrs = prList.loading;
-  const totalCount = prList.totalCount;
+  // Convenience accessors (also filter client-side by allowedOrgs as defense-in-depth)
+  const prs = useMemo(() => {
+    if (allowedOrgs.length === 0) return prList.items;
+    return prList.items.filter((pr) => {
+      const repoInfo = extractRepoFromUrl(pr.repository_url);
+      return repoInfo ? isRepoInAllowedOrgs(repoInfo.owner, allowedOrgs) : true;
+    });
+  }, [prList.items, allowedOrgs]);
+  const loadingPrs = prList.loading || !serverConfigLoaded;
+  const totalCount =
+    allowedOrgs.length > 0 && prs.length !== prList.items.length
+      ? prs.length
+      : prList.totalCount;
 
   // Search repositories with debounce
   useEffect(() => {
@@ -395,15 +343,12 @@ export function Home() {
     const timeout = setTimeout(async () => {
       setSearching(true);
       try {
-        let query = searchQuery.trim();
-        const slashMatch = query.match(/^([^/\s]+)\/([^/\s]+)$/);
-        if (slashMatch) {
-          const [, org, name] = slashMatch;
-          query = `org:${org} ${name}`;
-        }
-
+        const query = buildScopedRepoSearchQuery(searchQuery, allowedOrgs);
         const data = await github.searchRepos(query);
-        setSearchResults(data.items || []);
+        const items = (data.items || []).filter((repo) =>
+          isRepoInAllowedOrgs(repo.full_name, allowedOrgs)
+        );
+        setSearchResults(items);
       } catch (e) {
         console.error("Failed to search repos:", e);
       } finally {
@@ -412,7 +357,7 @@ export function Home() {
     }, 300);
 
     return () => clearTimeout(timeout);
-  }, [github, searchQuery]);
+  }, [github, searchQuery, allowedOrgs]);
 
   const handleAddRepo = useCallback((fullName: string) => {
     setConfig((prev) => {
@@ -537,237 +482,252 @@ export function Home() {
                 Add a filter to get started →
               </span>
             )}
-            {config.repos.map((repo) => {
-              const isAllRepos = isAllReposFilter(repo);
-              const modeOption = MODE_OPTIONS.find(
-                (m) => m.value === repo.mode
-              )!;
-              const isOpen = openRepoDropdown === repo.name;
-              const isEnabled = repo.enabled !== false;
-              // For "All Repos", exclude the "All PRs" mode since it would be too broad
-              const availableModes = isAllRepos
-                ? MODE_OPTIONS.filter((m) => m.value !== "all")
-                : MODE_OPTIONS;
+            {config.repos
+              .filter(
+                (repo) =>
+                  isAllReposFilter(repo) ||
+                  isRepoInAllowedOrgs(repo.name, allowedOrgs)
+              )
+              .map((repo) => {
+                const isAllRepos = isAllReposFilter(repo);
+                const modeOption = MODE_OPTIONS.find(
+                  (m) => m.value === repo.mode
+                )!;
+                const isOpen = openRepoDropdown === repo.name;
+                const isEnabled = repo.enabled !== false;
+                // For unscoped "All Repos", exclude "All PRs" (too broad across all of GitHub);
+                // when scoped via PULLDASH_ORGS, "All PRs" is scoped to those org(s) and allowed.
+                const availableModes =
+                  isAllRepos && allowedOrgs.length === 0
+                    ? MODE_OPTIONS.filter((m) => m.value !== "all")
+                    : MODE_OPTIONS;
+                const allReposLabel =
+                  allowedOrgs.length > 0
+                    ? `${allowedOrgs.join(", ")} · ${modeOption.label}`
+                    : modeOption.label;
 
-              return (
-                <div key={repo.name} className="relative">
-                  <div
-                    role="button"
-                    tabIndex={0}
-                    onClick={(e) => {
-                      if (!isOpen) {
-                        const rect = e.currentTarget.getBoundingClientRect();
-                        setRepoDropdownPosition({
-                          top: rect.bottom + 4,
-                          left: rect.left,
-                        });
-                      }
-                      setOpenRepoDropdown(isOpen ? null : repo.name);
-                      setShowAddRepo(false);
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        const rect = e.currentTarget.getBoundingClientRect();
-                        setRepoDropdownPosition({
-                          top: rect.bottom + 4,
-                          left: rect.left,
-                        });
+                return (
+                  <div key={repo.name} className="relative">
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={(e) => {
+                        if (!isOpen) {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          setRepoDropdownPosition({
+                            top: rect.bottom + 4,
+                            left: rect.left,
+                          });
+                        }
                         setOpenRepoDropdown(isOpen ? null : repo.name);
                         setShowAddRepo(false);
-                      }
-                    }}
-                    className={cn(
-                      "inline-flex items-center gap-1.5 pl-2 pr-1.5 py-1 rounded-md text-xs transition-colors border cursor-pointer",
-                      isOpen
-                        ? "bg-muted border-border"
-                        : isAllRepos
-                          ? isEnabled
-                            ? "bg-primary/10 border-primary/30 hover:bg-primary/20 hover:border-primary/50"
-                            : "bg-muted/30 border-border/50 opacity-50"
-                          : isEnabled
-                            ? "bg-muted/50 border-transparent hover:bg-muted hover:border-border"
-                            : "bg-muted/30 border-border/50 opacity-50"
-                    )}
-                  >
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleToggleRepo(repo.name);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          setRepoDropdownPosition({
+                            top: rect.bottom + 4,
+                            left: rect.left,
+                          });
+                          setOpenRepoDropdown(isOpen ? null : repo.name);
+                          setShowAddRepo(false);
+                        }
                       }}
                       className={cn(
-                        "p-0.5 rounded transition-colors",
-                        isEnabled
-                          ? "hover:bg-muted-foreground/20 text-muted-foreground hover:text-foreground"
-                          : "hover:bg-muted-foreground/20 text-muted-foreground/50 hover:text-foreground"
-                      )}
-                      title={isEnabled ? "Disable filter" : "Enable filter"}
-                    >
-                      {isEnabled ? (
-                        <Eye className="w-3 h-3" />
-                      ) : (
-                        <EyeOff className="w-3 h-3" />
-                      )}
-                    </button>
-                    <modeOption.icon
-                      className={cn(
-                        "w-3 h-3",
-                        isAllRepos
-                          ? isEnabled
-                            ? "text-primary"
-                            : "text-muted-foreground/50"
-                          : "text-muted-foreground"
-                      )}
-                    />
-                    <span
-                      className={cn(
-                        isAllRepos ? "font-medium" : "font-mono",
-                        !isEnabled && "line-through"
+                        "inline-flex items-center gap-1.5 pl-2 pr-1.5 py-1 rounded-md text-xs transition-colors border cursor-pointer",
+                        isOpen
+                          ? "bg-muted border-border"
+                          : isAllRepos
+                            ? isEnabled
+                              ? "bg-primary/10 border-primary/30 hover:bg-primary/20 hover:border-primary/50"
+                              : "bg-muted/30 border-border/50 opacity-50"
+                            : isEnabled
+                              ? "bg-muted/50 border-transparent hover:bg-muted hover:border-border"
+                              : "bg-muted/30 border-border/50 opacity-50"
                       )}
                     >
-                      {isAllRepos ? modeOption.label : repo.name}
-                    </span>
-                    {repo.mode === "authored-by" && repo.authoredBy && (
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleToggleRepo(repo.name);
+                        }}
+                        className={cn(
+                          "p-0.5 rounded transition-colors",
+                          isEnabled
+                            ? "hover:bg-muted-foreground/20 text-muted-foreground hover:text-foreground"
+                            : "hover:bg-muted-foreground/20 text-muted-foreground/50 hover:text-foreground"
+                        )}
+                        title={isEnabled ? "Disable filter" : "Enable filter"}
+                      >
+                        {isEnabled ? (
+                          <Eye className="w-3 h-3" />
+                        ) : (
+                          <EyeOff className="w-3 h-3" />
+                        )}
+                      </button>
+                      <modeOption.icon
+                        className={cn(
+                          "w-3 h-3",
+                          isAllRepos
+                            ? isEnabled
+                              ? "text-primary"
+                              : "text-muted-foreground/50"
+                            : "text-muted-foreground"
+                        )}
+                      />
                       <span
                         className={cn(
-                          "text-muted-foreground",
+                          isAllRepos ? "font-medium" : "font-mono",
                           !isEnabled && "line-through"
                         )}
                       >
-                        @{repo.authoredBy}
+                        {isAllRepos ? allReposLabel : repo.name}
                       </span>
-                    )}
-                    <ChevronDown className="w-3 h-3 text-muted-foreground" />
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleRemoveRepo(repo.name);
-                      }}
-                      className="p-0.5 rounded hover:bg-destructive/20 hover:text-destructive transition-colors"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
-                  </div>
-
-                  {isOpen && (
-                    <>
-                      {/* Backdrop to close dropdown when clicking outside */}
-                      <div
-                        className="fixed inset-0 z-40"
-                        onClick={() => {
-                          setOpenRepoDropdown(null);
-                          setShowAuthoredByInput(null);
-                          setAuthoredByInput("");
+                      {repo.mode === "authored-by" && repo.authoredBy && (
+                        <span
+                          className={cn(
+                            "text-muted-foreground",
+                            !isEnabled && "line-through"
+                          )}
+                        >
+                          @{repo.authoredBy}
+                        </span>
+                      )}
+                      <ChevronDown className="w-3 h-3 text-muted-foreground" />
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleRemoveRepo(repo.name);
                         }}
-                      />
-                      <div
-                        className="fixed w-56 bg-card border border-border rounded-lg shadow-xl z-50 max-w-[calc(100vw-1rem)] sm:max-w-none"
-                        style={{
-                          top: repoDropdownPosition.top,
-                          left: repoDropdownPosition.left,
-                        }}
+                        className="p-0.5 rounded hover:bg-destructive/20 hover:text-destructive transition-colors"
                       >
-                        {showAuthoredByInput === repo.name ? (
-                          <div className="p-3">
-                            <div className="text-xs font-medium mb-2">
-                              Enter GitHub username
-                            </div>
-                            <form
-                              onSubmit={(e) => {
-                                e.preventDefault();
-                                if (authoredByInput.trim()) {
-                                  handleRepoModeChange(
-                                    repo.name,
-                                    "authored-by",
-                                    authoredByInput.trim()
-                                  );
-                                  setOpenRepoDropdown(null);
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+
+                    {isOpen && (
+                      <>
+                        {/* Backdrop to close dropdown when clicking outside */}
+                        <div
+                          className="fixed inset-0 z-40"
+                          onClick={() => {
+                            setOpenRepoDropdown(null);
+                            setShowAuthoredByInput(null);
+                            setAuthoredByInput("");
+                          }}
+                        />
+                        <div
+                          className="fixed w-56 bg-card border border-border rounded-lg shadow-xl z-50 max-w-[calc(100vw-1rem)] sm:max-w-none"
+                          style={{
+                            top: repoDropdownPosition.top,
+                            left: repoDropdownPosition.left,
+                          }}
+                        >
+                          {showAuthoredByInput === repo.name ? (
+                            <div className="p-3">
+                              <div className="text-xs font-medium mb-2">
+                                Enter GitHub username
+                              </div>
+                              <form
+                                onSubmit={(e) => {
+                                  e.preventDefault();
+                                  if (authoredByInput.trim()) {
+                                    handleRepoModeChange(
+                                      repo.name,
+                                      "authored-by",
+                                      authoredByInput.trim()
+                                    );
+                                    setOpenRepoDropdown(null);
+                                    setShowAuthoredByInput(null);
+                                    setAuthoredByInput("");
+                                  }
+                                }}
+                              >
+                                <div className="flex gap-2">
+                                  <div className="relative flex-1">
+                                    <span className="absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground text-xs">
+                                      @
+                                    </span>
+                                    <input
+                                      type="text"
+                                      value={authoredByInput}
+                                      onChange={(e) =>
+                                        setAuthoredByInput(e.target.value)
+                                      }
+                                      placeholder="username"
+                                      className="w-full h-7 pl-6 pr-2 rounded-md border border-border bg-muted/50 text-xs placeholder:text-muted-foreground/60 focus:outline-none focus:ring-2 focus:ring-ring focus:border-transparent"
+                                      autoFocus
+                                    />
+                                  </div>
+                                  <button
+                                    type="submit"
+                                    disabled={!authoredByInput.trim()}
+                                    className="px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs font-medium disabled:opacity-50 disabled:cursor-not-allowed"
+                                  >
+                                    Apply
+                                  </button>
+                                </div>
+                              </form>
+                              <button
+                                onClick={() => {
                                   setShowAuthoredByInput(null);
                                   setAuthoredByInput("");
-                                }
-                              }}
-                            >
-                              <div className="flex gap-2">
-                                <div className="relative flex-1">
-                                  <span className="absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground text-xs">
-                                    @
-                                  </span>
-                                  <input
-                                    type="text"
-                                    value={authoredByInput}
-                                    onChange={(e) =>
-                                      setAuthoredByInput(e.target.value)
-                                    }
-                                    placeholder="username"
-                                    className="w-full h-7 pl-6 pr-2 rounded-md border border-border bg-muted/50 text-xs placeholder:text-muted-foreground/60 focus:outline-none focus:ring-2 focus:ring-ring focus:border-transparent"
-                                    autoFocus
-                                  />
+                                }}
+                                className="mt-2 text-[10px] text-muted-foreground hover:text-foreground transition-colors"
+                              >
+                                ← Back to modes
+                              </button>
+                            </div>
+                          ) : (
+                            availableModes.map((option) => (
+                              <button
+                                key={option.value}
+                                onClick={() => {
+                                  if (option.value === "authored-by") {
+                                    setShowAuthoredByInput(repo.name);
+                                    setAuthoredByInput(repo.authoredBy || "");
+                                  } else {
+                                    handleRepoModeChange(
+                                      repo.name,
+                                      option.value
+                                    );
+                                    setOpenRepoDropdown(null);
+                                  }
+                                }}
+                                className={cn(
+                                  "w-full flex items-start gap-2.5 px-3 py-2 hover:bg-muted/50 transition-colors text-left",
+                                  repo.mode === option.value && "bg-muted/50"
+                                )}
+                              >
+                                <option.icon className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                                <div className="flex-1 min-w-0">
+                                  <div className="font-medium text-xs">
+                                    {option.label}
+                                    {option.value === "authored-by" &&
+                                      repo.mode === "authored-by" &&
+                                      repo.authoredBy && (
+                                        <span className="text-muted-foreground font-normal ml-1">
+                                          @{repo.authoredBy}
+                                        </span>
+                                      )}
+                                  </div>
+                                  <div className="text-[10px] text-muted-foreground">
+                                    {option.description}
+                                  </div>
                                 </div>
-                                <button
-                                  type="submit"
-                                  disabled={!authoredByInput.trim()}
-                                  className="px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs font-medium disabled:opacity-50 disabled:cursor-not-allowed"
-                                >
-                                  Apply
-                                </button>
-                              </div>
-                            </form>
-                            <button
-                              onClick={() => {
-                                setShowAuthoredByInput(null);
-                                setAuthoredByInput("");
-                              }}
-                              className="mt-2 text-[10px] text-muted-foreground hover:text-foreground transition-colors"
-                            >
-                              ← Back to modes
-                            </button>
-                          </div>
-                        ) : (
-                          availableModes.map((option) => (
-                            <button
-                              key={option.value}
-                              onClick={() => {
-                                if (option.value === "authored-by") {
-                                  setShowAuthoredByInput(repo.name);
-                                  setAuthoredByInput(repo.authoredBy || "");
-                                } else {
-                                  handleRepoModeChange(repo.name, option.value);
-                                  setOpenRepoDropdown(null);
-                                }
-                              }}
-                              className={cn(
-                                "w-full flex items-start gap-2.5 px-3 py-2 hover:bg-muted/50 transition-colors text-left",
-                                repo.mode === option.value && "bg-muted/50"
-                              )}
-                            >
-                              <option.icon className="w-3.5 h-3.5 mt-0.5 shrink-0" />
-                              <div className="flex-1 min-w-0">
-                                <div className="font-medium text-xs">
-                                  {option.label}
-                                  {option.value === "authored-by" &&
-                                    repo.mode === "authored-by" &&
-                                    repo.authoredBy && (
-                                      <span className="text-muted-foreground font-normal ml-1">
-                                        @{repo.authoredBy}
-                                      </span>
-                                    )}
-                                </div>
-                                <div className="text-[10px] text-muted-foreground">
-                                  {option.description}
-                                </div>
-                              </div>
-                              {repo.mode === option.value && (
-                                <Check className="w-3.5 h-3.5 text-primary mt-0.5" />
-                              )}
-                            </button>
-                          ))
-                        )}
-                      </div>
-                    </>
-                  )}
-                </div>
-              );
-            })}
+                                {repo.mode === option.value && (
+                                  <Check className="w-3.5 h-3.5 text-primary mt-0.5" />
+                                )}
+                              </button>
+                            ))
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                );
+              })}
           </div>
 
           {/* Add Repo - pushed to right */}
@@ -834,7 +794,11 @@ export function Home() {
                           type="text"
                           value={searchQuery}
                           onChange={(e) => setSearchQuery(e.target.value)}
-                          placeholder="Search repositories..."
+                          placeholder={
+                            allowedOrgs.length > 0
+                              ? `Search ${allowedOrgs.join(", ")} repos...`
+                              : "Search repositories..."
+                          }
                           className="w-full h-7 pl-7 pr-3 rounded-md border border-border bg-muted/50 text-xs placeholder:text-muted-foreground/60 focus:outline-none focus:ring-2 focus:ring-ring focus:border-transparent"
                           autoFocus
                         />
@@ -860,10 +824,14 @@ export function Home() {
                           </div>
                           <div className="flex-1 min-w-0">
                             <span className="font-medium text-xs">
-                              All Repos
+                              {allowedOrgs.length > 0
+                                ? `All ${allowedOrgs.join(", ")} Repos`
+                                : "All Repos"}
                             </span>
                             <span className="text-[10px] text-muted-foreground ml-1.5">
-                              PRs across all repositories
+                              {allowedOrgs.length > 0
+                                ? `PRs across ${allowedOrgs.join(", ")}`
+                                : "PRs across all repositories"}
                             </span>
                           </div>
                         </button>

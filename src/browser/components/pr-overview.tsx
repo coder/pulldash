@@ -1076,6 +1076,7 @@ export const PROverview = memo(function PROverview() {
                   createdAt={pr.created_at}
                   body={pr.body}
                   bodyHtml={pr.body_html}
+                  allowHtmlPreview
                   isAuthor
                   reactions={reactions.issue}
                   onAddReaction={canWrite ? handleAddPRReaction : undefined}
@@ -2262,6 +2263,7 @@ function CommentBox({
   createdAt,
   body,
   bodyHtml,
+  allowHtmlPreview,
   isAuthor,
   reactions,
   onAddReaction,
@@ -2277,6 +2279,8 @@ function CommentBox({
   body: string | null;
   /** Pre-rendered HTML with signed attachment URLs from GitHub's API */
   bodyHtml?: string;
+  /** Allow opt-in sandboxed ```html-preview / ```pr-html blocks */
+  allowHtmlPreview?: boolean;
   isAuthor?: boolean;
   reactions?: Reaction[];
   onAddReaction?: (content: ReactionContent) => void;
@@ -2343,6 +2347,7 @@ function CommentBox({
         {body || bodyHtml ? (
           <Markdown
             html={bodyHtml}
+            allowHtmlPreview={allowHtmlPreview}
             emptyState={
               <p className="text-sm text-muted-foreground italic">
                 No description provided.

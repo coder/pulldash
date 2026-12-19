@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { parseAllowedOrgs } from "@/browser/lib/org-scope";
 
 // ============================================================================
 // GitHub OAuth App Configuration
@@ -7,9 +8,13 @@ import { Hono } from "hono";
 // OAuth App (not GitHub App) - enables simple user authentication
 // like the GitHub CLI, without requiring app installation on repos.
 // Users just authorize and get access to their repos based on scopes.
-const GITHUB_CLIENT_ID = "Ov23ct2e5eDCkITh5xlh";
+// Self-hosted instances can override via GITHUB_CLIENT_ID env var.
+const GITHUB_CLIENT_ID = process.env.GITHUB_CLIENT_ID || "Ov23ct2e5eDCkITh5xlh";
 // Note: Client secret would be added here for OAuth web flow in the future
 // const GITHUB_CLIENT_SECRET = process.env.GITHUB_CLIENT_SECRET;
+
+// Optional org scope for self-hosted instances (e.g. PULLDASH_ORGS=my-org)
+const ALLOWED_ORGS = parseAllowedOrgs(process.env.PULLDASH_ORGS);
 
 // ============================================================================
 // API Routes
@@ -17,6 +22,12 @@ const GITHUB_CLIENT_ID = "Ov23ct2e5eDCkITh5xlh";
 
 const api = new Hono()
   .basePath("/api")
+
+  // Health check for self-hosted deployments and reverse proxies
+  .get("/health", (c) => c.json({ ok: true }))
+
+  // Runtime configuration for self-hosted deployments (non-secret)
+  .get("/config", (c) => c.json({ allowedOrgs: ALLOWED_ORGS }))
 
   // Device Authorization - Step 1: Request device code
   // Proxies to GitHub since their endpoint doesn't support CORS
